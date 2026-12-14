@@ -117,6 +117,9 @@ static void app_send_status(uint8_t code);
 #define AUDIO_CONTROL_RESUME 1
 #define AUDIO_CONTROL_FLUSH  2
 #define AUDIO_CONTROL_STOP   3
+/* How far ahead SETRATE schedules playback. Covers queue start-up and the
+ * first packets arriving; play/skip respond this much later. */
+#define AUDIO_START_LEAD_MS  200
 
 /* ── Configuration ── */
 #define AIRPLAY_PORT 7000
@@ -3276,28 +3279,40 @@ static void app_send_audio_config(carplay_audio_stream_t *stream) {
     app_send_msg(MSG_AUDIO_CONFIG, payload, sizeof(payload));
 }
 
+/* Header: type(4) seq(2) pad(2) rtpTimestamp(4) arrivalHostTicks(8). The
+ * arrival time lets the app schedule from when the packet reached us, not
+ * when it got through the IPC socket. */
 static void app_send_audio_packet(carplay_audio_stream_t *stream,
                                   uint16_t sequence, uint32_t timestamp,
+                                  uint64_t arrivalTicks,
                                   const uint8_t *bytes, uint32_t length) {
-    uint32_t msgLength = 12 + length;
+    uint32_t msgLength = 20 + length;
     uint8_t *message = malloc(msgLength);
     if (!message) return;
-    memset(message, 0, 12);
+    memset(message, 0, 20);
     memcpy(message, &stream->type, 4);
     memcpy(message + 4, &sequence, 2);
     memcpy(message + 8, &timestamp, 4);
-    memcpy(message + 12, bytes, length);
+    memcpy(message + 12, &arrivalTicks, 8);
+    memcpy(message + 20, bytes, length);
     app_send_msg(MSG_AUDIO_PACKET, message, msgLength);
     free(message);
 }
 
-static void app_send_audio_control(uint32_t streamType, uint8_t action) {
-    uint8_t payload[5] = {0};
+/* startTicks: mach host time the first sample must be heard, 0 = ASAP. */
+static void app_send_audio_control_at(uint32_t streamType, uint8_t action,
+                                      uint64_t startTicks) {
+    uint8_t payload[13] = {0};
     memcpy(payload, &streamType, 4);
     payload[4] = action;
+    memcpy(payload + 5, &startTicks, 8);
     bool sent = app_send_msg(MSG_AUDIO_CONTROL, payload, sizeof(payload));
     printf("[AUDIO] control stream=%u action=%u app=%s\n",
            streamType, action, sent ? "sent" : "failed");
+}
+
+static void app_send_audio_control(uint32_t streamType, uint8_t action) {
+    app_send_audio_control_at(streamType, action, 0);
 }
 
 static void audio_process_rtp_packet(carplay_audio_stream_t *stream,
@@ -3311,6 +3326,7 @@ static void audio_process_rtp_packet(carplay_audio_stream_t *stream,
     memcpy(&timestampNetwork, packet + 4, 4);
     uint16_t sequence = ntohs(sequenceNetwork);
     uint32_t timestamp = ntohl(timestampNetwork);
+    uint64_t arrivalTicks = mach_absolute_time();
     uint64_t arrivalNanos = monotonic_nanos_now();
     uint64_t arrivalGapNanos = stream->lastArrivalNanos
         ? arrivalNanos - stream->lastArrivalNanos : 0;
@@ -3410,8 +3426,8 @@ static void audio_process_rtp_packet(carplay_audio_stream_t *stream,
     stream->lastRtpTimestamp = timestamp;
     stream->lastHostNTP =
         ((uint64_t)hostSeconds << 32) | hostFraction;
-    app_send_audio_packet(stream, sequence, timestamp, encrypted,
-                          (uint32_t)ciphertextLength);
+    app_send_audio_packet(stream, sequence, timestamp, arrivalTicks,
+                          encrypted, (uint32_t)ciphertextLength);
     if (stream->packetCount <= 3 ||
         (stream->packetCount % 500) == 0) {
         printf("[AUDIO] stream=%u packet #%llu seq=%u ts=%u bytes=%zu\n",
@@ -5036,9 +5052,22 @@ static void handle_setrate(int sock, const HTTPReq *r) {
          * current synchronized network time, then applies that same anchor
          * locally. The network-time seconds in this plist omit the NTP epoch
          * bias used on the UDP timing wire.
+         *
+         * The sender syncs video to the time we return, so it has to be when
+         * rtpTime is actually heard. A cold AudioQueue cannot start "now";
+         * answering now left audio 100-300 ms behind video. Return a time
+         * slightly ahead and have the app start the queue exactly then.
          */
+        bool playing = rate.doubleValue != 0.0;
+        uint64_t anchorTicks = mach_absolute_time();
+        if (playing) {
+            mach_timebase_info_data_t timebase;
+            mach_timebase_info(&timebase);
+            anchorTicks += AUDIO_START_LEAD_MS * 1000000ULL *
+                           timebase.denom / timebase.numer;
+        }
         uint64_t synchronizedNTP =
-            synchronized_ntp_for_host_ticks(mach_absolute_time(), NULL);
+            synchronized_ntp_for_host_ticks(anchorTicks, NULL);
         uint32_t ntpSeconds = (uint32_t)(synchronizedNTP >> 32);
         uint32_t ntpFraction = (uint32_t)synchronizedNTP;
         uint32_t networkSeconds = ntpSeconds - NTP_EPOCH_OFFSET;
@@ -5062,9 +5091,9 @@ static void handle_setrate(int sock, const HTTPReq *r) {
         send_response(sock, "RTSP/1.0", 200, "OK",
                       "application/x-apple-binary-plist",
                       body.bytes, body.length, r->cseq);
-        app_send_audio_control(103, rate.doubleValue == 0.0
-                                    ? AUDIO_CONTROL_PAUSE
-                                    : AUDIO_CONTROL_RESUME);
+        app_send_audio_control_at(103, playing ? AUDIO_CONTROL_RESUME
+                                               : AUDIO_CONTROL_PAUSE,
+                                  playing ? anchorTicks : 0);
     }
 }
 
