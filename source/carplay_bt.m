@@ -931,7 +931,7 @@ static void handle_ctrl_msg(uint16_t msg_id, uint8_t *params, int plen) {
         printf("[CP] *** RequestAuthChallenge ***\n");
         if (plen>=4) {
             int dlen=((params[0]<<8)|params[1])-4;
-            if (dlen>0&&dlen<=1024) send_auth_response(&params[4],dlen);
+            if (dlen>0&&dlen<=1024&&dlen<=plen-4) send_auth_response(&params[4],dlen);
         }
         break;
     }
@@ -1293,6 +1293,7 @@ static void handler(uint8_t type, uint16_t ch, uint8_t *pkt, uint16_t sz) {
                 uint8_t *m=&pkt[9]; int pl=sz-10;
                 if(pl>=6&&m[0]==0x40&&m[1]==0x40) {
                     uint16_t mlen=(m[2]<<8)|m[3], mid=(m[4]<<8)|m[5];
+                    if(mlen<6||mlen>pl) return; /* length comes from the peer, unauthenticated */
                     handle_ctrl_msg(mid,&m[6],mlen-6);
                 }
                 return;

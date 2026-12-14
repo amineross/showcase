@@ -4138,10 +4138,19 @@ static void *screen_thread_func(void *arg) {
         uint8_t opcode = header[4];
 
         /* Ensure body buffer is big enough */
+        if (bodySize > 8u << 20) { /* also keeps bodySize + 4096 from wrapping */
+            printf("[SCREEN] Frame too big (%u bytes), dropping connection\n", bodySize);
+            break;
+        }
         if (bodySize > 0) {
             if (bodySize > bodyAlloc) {
+                uint8_t *grown = realloc(body, bodySize + 4096);
+                if (!grown) {
+                    printf("[SCREEN] Out of memory for %u byte frame\n", bodySize);
+                    break;
+                }
+                body = grown;
                 bodyAlloc = bodySize + 4096;
-                body = realloc(body, bodyAlloc);
             }
             if (!screen_read_exact(clientFd, body, bodySize, "body")) {
                 printf("[SCREEN] Connection closed (body read, expected %u)\n", bodySize);
