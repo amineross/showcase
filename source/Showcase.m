@@ -2129,6 +2129,10 @@ static NSString *validateSSID(NSString *ssid) {
     BOOL _haveSequence;
     uint16_t _lastSequence;
     uint64_t _lastRenderReportNanos;
+    uint64_t _startHostTicks;   /* when the next sample must be heard, 0 = ASAP */
+    BOOL _haveSendClock;
+    uint32_t _firstTimestamp;
+    double _sendClockTicks;
 }
 - (instancetype)initWithStreamType:(uint32_t)streamType;
 - (BOOL)configureFormat:(uint64_t)formatMask
@@ -2136,11 +2140,13 @@ static NSString *validateSSID(NSString *ssid) {
                latency:(uint32_t)latencyMs;
 - (void)enqueuePacket:(const uint8_t *)bytes
                length:(uint32_t)length
-             sequence:(uint16_t)sequence;
+             sequence:(uint16_t)sequence
+            timestamp:(uint32_t)timestamp
+              arrival:(uint64_t)arrivalTicks;
 - (void)completedBuffer:(AudioQueueBufferRef)buffer
                forQueue:(AudioQueueRef)queue;
 - (void)reportPlaybackTimeForQueue:(AudioQueueRef)queue;
-- (void)setPlaybackPaused:(BOOL)paused;
+- (void)setPlaybackPaused:(BOOL)paused startHostTicks:(uint64_t)startTicks;
 - (void)flushBufferedAudio;
 - (void)stop;
 @end
@@ -2188,11 +2194,54 @@ static OSStatus carplay_aac_input_callback(
     return noErr;
 }
 
+static double carplay_host_ticks_per_second(void) {
+    static mach_timebase_info_data_t timebase;
+    if (!timebase.denom) mach_timebase_info(&timebase);
+    return 1e9 * timebase.denom / timebase.numer;
+}
+
+/* Time from the queue rendering a sample to it being heard, in host ticks. */
+static uint64_t carplay_audio_output_latency_ticks(void) {
+    AVAudioSession *session = [AVAudioSession sharedInstance];
+    double seconds = session.outputLatency + session.IOBufferDuration;
+    return (uint64_t)(seconds * carplay_host_ticks_per_second());
+}
+
 @implementation CarPlayAudioPlayer
 
 - (instancetype)initWithStreamType:(uint32_t)streamType {
     if ((self = [super init])) _streamType = streamType;
     return self;
+}
+
+/* Starts or resumes the queue so the next sample is heard at _startHostTicks,
+ * the time SETRATE promised the sender. Video is synced to that promise. */
+- (void)startQueue {
+    UInt32 preparedFrames = 0;
+    if (!_started) AudioQueuePrime(_audioQueue, 0, &preparedFrames);
+    uint64_t latency = carplay_audio_output_latency_ticks();
+    uint64_t now = mach_absolute_time();
+    AudioTimeStamp at;
+    memset(&at, 0, sizeof(at));
+    BOOL scheduled = _startHostTicks > now + latency;
+    if (scheduled) {
+        at.mHostTime = _startHostTicks - latency;
+        at.mFlags = kAudioTimeStampHostTimeValid;
+    }
+    OSStatus status = AudioQueueStart(_audioQueue, scheduled ? &at : NULL);
+    if (_startHostTicks && !scheduled) {
+        ip_log("audio stream %u started %.0f ms late", _streamType,
+               (double)(now + latency - _startHostTicks) * 1000.0 /
+                   carplay_host_ticks_per_second());
+    }
+    _startHostTicks = 0;
+    if (status == noErr) {
+        _started = YES;
+        _paused = NO;
+    }
+    ip_log("audio stream %u start status=%d primed=%u queued=%lu %s",
+           _streamType, (int)status, preparedFrames,
+           (unsigned long)_queuedPackets, scheduled ? "scheduled" : "asap");
 }
 
 - (BOOL)configureFormat:(uint64_t)formatMask
@@ -2350,25 +2399,19 @@ static OSStatus carplay_aac_input_callback(
     _isPCM = isPCM || _decodeAACToPCM;
     _queuedPackets = 0;
     /*
-     * MainHighAudio is a jitter-buffered media stream. The sender asked for
-     * one second of latency in every observed Spotify SETUP, but starting
-     * after the old six-packet floor left only 139 ms at 44.1 kHz. Video
-     * bursts on the shared IPC path routinely exceed that and drained the
-     * queue. Other stream types retain the proven six-packet start.
+     * MainHighAudio (102) is scheduled: each sample must be heard latencyMs
+     * after the sender sent it, and the sender delays video by the same
+     * amount. Waiting for latencyMs of packets and then starting ASAP left
+     * audio 0.5-0.9 s behind video. The scheduled start still leaves
+     * latencyMs of buffer, so the six-packet gate is enough.
      */
     _requiredStartPackets = 6;
-    if (_streamType == 102 && latencyMs > 0 &&
-        sampleRate > 0 && _framesPerPacket > 0) {
-        double requestedPackets =
-            ((double)latencyMs * sampleRate) /
-            (1000.0 * (double)_framesPerPacket);
-        _requiredStartPackets =
-            MAX((NSUInteger)6, (NSUInteger)ceil(requestedPackets));
-    }
     _outstandingBuffers = 0;
     _queueDrainCount = 0;
     _started = NO;
-    _paused = NO;
+    /* Buffered audio waits for SETRATE rate=1. Starting on the first six
+     * packets ran the queue before the anchor we promise the sender. */
+    _paused = _streamType == 103;
     _haveSequence = NO;
     _lastRenderReportNanos = 0;
     ip_log("audio stream %u configured format=0x%llx %.0fHz/%uch "
@@ -2380,13 +2423,57 @@ static OSStatus carplay_aac_input_callback(
     return YES;
 }
 
+/* Estimate when the sender sent the first queued sample: the packet that
+ * arrived with the least delay, minus how far its timestamp is past the first
+ * one. Packets come in ~400 ms Wi-Fi bursts, so later ones only lower it. */
+- (void)trackSendClock:(uint32_t)timestamp arrival:(uint64_t)arrivalTicks {
+    double ticksPerSecond = carplay_host_ticks_per_second();
+    double now = (double)arrivalTicks;
+    if (!_haveSendClock) {
+        _haveSendClock = YES;
+        _firstTimestamp = timestamp;
+        _sendClockTicks = now;
+    }
+    double sent = now - (double)(int32_t)(timestamp - _firstTimestamp) /
+                            _sampleRate * ticksPerSecond;
+    if (sent < _sendClockTicks) _sendClockTicks = sent;
+    _startHostTicks = (uint64_t)(_sendClockTicks +
+                                 _latencyMs / 1000.0 * ticksPerSecond);
+}
+
+/* Lost UDP packets: play silence in their slot. Skipping them pulled the rest
+ * of the stream ahead of the sender's timeline. */
+- (void)enqueueSilentPackets:(int)count {
+    UInt32 bytesPerPacket = _framesPerPacket * _decodedBytesPerFrame;
+    for (int i = 0; i < count; i++) {
+        AudioQueueBufferRef silence = NULL;
+        if (AudioQueueAllocateBuffer(_audioQueue, bytesPerPacket,
+                                     &silence) != noErr) return;
+        memset(silence->mAudioData, 0, bytesPerPacket);
+        silence->mAudioDataByteSize = bytesPerPacket;
+        if (AudioQueueEnqueueBuffer(_audioQueue, silence, 0, NULL) != noErr) {
+            AudioQueueFreeBuffer(_audioQueue, silence);
+            return;
+        }
+        __sync_add_and_fetch(&_outstandingBuffers, 1);
+    }
+}
+
 - (void)enqueuePacket:(const uint8_t *)bytes
                length:(uint32_t)length
-             sequence:(uint16_t)sequence {
+             sequence:(uint16_t)sequence
+            timestamp:(uint32_t)timestamp
+              arrival:(uint64_t)arrivalTicks {
     if (!_audioQueue || !bytes || length == 0) return;
     if (_haveSequence && sequence != (uint16_t)(_lastSequence + 1)) {
+        int16_t missing = (int16_t)(sequence - _lastSequence - 1);
         ip_log("audio stream %u RTP gap expected=%u got=%u",
                _streamType, (uint16_t)(_lastSequence + 1), sequence);
+        /* A bigger jump either way is a new sequence, not loss. */
+        if (_decodeAACToPCM && missing >= -64 && missing <= 64) {
+            if (missing < 0) return; /* late or duplicate: its slot has played */
+            [self enqueueSilentPackets:missing];
+        }
     }
     _lastSequence = sequence;
     _haveSequence = YES;
@@ -2468,21 +2555,15 @@ static OSStatus carplay_aac_input_callback(
         return;
     }
 
-    int32_t outstanding =
-        __sync_add_and_fetch(&_outstandingBuffers, 1);
+    __sync_add_and_fetch(&_outstandingBuffers, 1);
     _queuedPackets++;
-    if (!_started && !_paused &&
-        outstanding >= (int32_t)_requiredStartPackets) {
-        UInt32 preparedFrames = 0;
-        AudioQueuePrime(_audioQueue, 0, &preparedFrames);
-        status = AudioQueueStart(_audioQueue, NULL);
-        _started = status == noErr;
-        if (_started) _paused = NO;
-        ip_log("audio stream %u playback start status=%d primed=%u "
-               "buffered=%d/%lu",
-               _streamType, (int)status, preparedFrames, outstanding,
-               (unsigned long)_requiredStartPackets);
-    }
+    if (_streamType == 102 && _latencyMs > 0 && !_started)
+        [self trackSendClock:timestamp arrival:arrivalTicks];
+    /* Gate on packets queued since the last flush. _outstandingBuffers goes
+     * negative after AudioQueueReset (late callbacks), which held back the
+     * start while dozens of packets sat ready. */
+    if (!_started && !_paused && _queuedPackets >= _requiredStartPackets)
+        [self startQueue];
     if ((_queuedPackets % 500) == 0) {
         ip_log("audio stream %u live packets=%lu",
                _streamType, (unsigned long)_queuedPackets);
@@ -2503,7 +2584,7 @@ static OSStatus carplay_aac_input_callback(
     AudioQueueFreeBuffer(queue, buffer);
 }
 
-- (void)setPlaybackPaused:(BOOL)paused {
+- (void)setPlaybackPaused:(BOOL)paused startHostTicks:(uint64_t)startTicks {
     if (!_audioQueue) return;
 
     if (paused) {
@@ -2517,18 +2598,13 @@ static OSStatus carplay_aac_input_callback(
     }
 
     _paused = NO;
-    OSStatus status = noErr;
-    UInt32 preparedFrames = 0;
-    if (_started) {
-        status = AudioQueueStart(_audioQueue, NULL);
-    } else if (_outstandingBuffers >= (int32_t)_requiredStartPackets) {
-        AudioQueuePrime(_audioQueue, 0, &preparedFrames);
-        status = AudioQueueStart(_audioQueue, NULL);
-        _started = status == noErr;
+    _startHostTicks = startTicks;
+    if (_started || _queuedPackets >= _requiredStartPackets) {
+        [self startQueue];
+    } else {
+        ip_log("audio stream %u resume waiting for packets queued=%lu",
+               _streamType, (unsigned long)_queuedPackets);
     }
-    ip_log("audio stream %u resume status=%d started=%d queued=%lu primed=%u",
-           _streamType, (int)status, (int)_started,
-           (unsigned long)_queuedPackets, preparedFrames);
 }
 
 - (void)flushBufferedAudio {
@@ -2546,6 +2622,8 @@ static OSStatus carplay_aac_input_callback(
     _queuedPackets = 0;
     _haveSequence = NO;
     _lastRenderReportNanos = 0;
+    _startHostTicks = 0;
+    _haveSendClock = NO;
     OSStatus status = AudioQueueReset(_audioQueue);
     _outstandingBuffers = 0;
     if (_audioConverter) AudioConverterReset(_audioConverter);
@@ -2575,8 +2653,9 @@ static OSStatus carplay_aac_input_callback(
 
     int64_t sampleTime = (int64_t)llround(audioTime.mSampleTime);
     uint64_t hostTicks =
-        (audioTime.mFlags & kAudioTimeStampHostTimeValid)
-            ? audioTime.mHostTime : mach_absolute_time();
+        ((audioTime.mFlags & kAudioTimeStampHostTimeValid)
+            ? audioTime.mHostTime : mach_absolute_time()) +
+        carplay_audio_output_latency_ticks();
     uint8_t payload[20] = {0};
     memcpy(payload, &_streamType, 4);
     memcpy(payload + 4, &sampleTime, 8);
@@ -2612,6 +2691,8 @@ static OSStatus carplay_aac_input_callback(
     _queuedPackets = 0;
     _haveSequence = NO;
     _lastRenderReportNanos = 0;
+    _startHostTicks = 0;
+    _haveSendClock = NO;
 }
 
 - (void)dealloc {
@@ -5960,28 +6041,36 @@ static bool read_exact(int fd, uint8_t *buf, size_t len) {
             }
             free(payload);
         } else if (type == MSG_AUDIO_PACKET) {
-            if (len > 12) {
+            if (len > 20) {
                 uint32_t streamType = 0;
                 uint16_t sequence = 0;
+                uint32_t timestamp = 0;
+                uint64_t arrivalTicks = 0;
                 memcpy(&streamType, payload, 4);
                 memcpy(&sequence, payload + 4, 2);
+                memcpy(&timestamp, payload + 8, 4);
+                memcpy(&arrivalTicks, payload + 12, 8);
                 CarPlayAudioPlayer *player = self.audioPlayers[@(streamType)];
-                [player enqueuePacket:payload + 12
-                               length:len - 12
-                             sequence:sequence];
+                [player enqueuePacket:payload + 20
+                               length:len - 20
+                             sequence:sequence
+                            timestamp:timestamp
+                              arrival:arrivalTicks];
             }
             free(payload);
         } else if (type == MSG_AUDIO_CONTROL) {
-            if (len >= 5) {
+            if (len >= 13) {
                 uint32_t streamType = 0;
+                uint64_t startTicks = 0;
                 memcpy(&streamType, payload, 4);
+                memcpy(&startTicks, payload + 5, 8);
                 uint8_t action = payload[4];
                 CarPlayAudioPlayer *player =
                     self.audioPlayers[@(streamType)];
                 if (action == AUDIO_CONTROL_PAUSE) {
-                    [player setPlaybackPaused:YES];
+                    [player setPlaybackPaused:YES startHostTicks:0];
                 } else if (action == AUDIO_CONTROL_RESUME) {
-                    [player setPlaybackPaused:NO];
+                    [player setPlaybackPaused:NO startHostTicks:startTicks];
                 } else if (action == AUDIO_CONTROL_FLUSH) {
                     [player flushBufferedAudio];
                 } else if (action == AUDIO_CONTROL_STOP) {
