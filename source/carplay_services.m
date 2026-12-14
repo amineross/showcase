@@ -3208,6 +3208,10 @@ typedef struct {
     uint32_t flushUntilTimestamp;
     uint64_t flushDropCount;
     bool usesTCP;
+    /* Buffered pacing, under g_audio_control_lock */
+    uint64_t forwardedFrames;
+    uint64_t playedNanos;
+    uint64_t playingSinceNanos;   /* 0 = paused */
 } carplay_audio_stream_t;
 
 typedef struct {
@@ -3404,6 +3408,11 @@ static void audio_process_rtp_packet(carplay_audio_stream_t *stream,
     stream->lastSequence = sequence;
     stream->haveSequence = true;
     stream->packetCount++;
+    if (stream->usesTCP) {
+        pthread_mutex_lock(&g_audio_control_lock);
+        stream->forwardedFrames += stream->framesPerPacket;
+        pthread_mutex_unlock(&g_audio_control_lock);
+    }
     uint32_t hostSeconds = 0;
     uint32_t hostFraction = 0;
     get_ntp_time(&hostSeconds, &hostFraction);
@@ -3419,6 +3428,56 @@ static void audio_process_rtp_packet(carplay_audio_stream_t *stream,
                sequence, timestamp, ciphertextLength);
     }
 }
+
+/*
+ * MainBuffered sends minutes of audio within a few seconds. Forwarding it all
+ * at once left pause, skip and video stuck behind it on the IPC socket. Keep
+ * only this much ahead of playback; the rest waits in TCP.
+ */
+#define BUFFERED_AHEAD_SECONDS 3.0
+
+static void audio_pacer_set_playing(carplay_audio_stream_t *stream,
+                                    bool playing) {
+    pthread_mutex_lock(&g_audio_control_lock);
+    uint64_t now = monotonic_nanos_now();
+    if (playing && !stream->playingSinceNanos) {
+        stream->playingSinceNanos = now;
+    } else if (!playing && stream->playingSinceNanos) {
+        stream->playedNanos += now - stream->playingSinceNanos;
+        stream->playingSinceNanos = 0;
+    }
+    pthread_mutex_unlock(&g_audio_control_lock);
+}
+
+static void audio_pacer_reset(carplay_audio_stream_t *stream) {
+    pthread_mutex_lock(&g_audio_control_lock);
+    stream->forwardedFrames = 0;
+    stream->playedNanos = 0;
+    if (stream->playingSinceNanos)
+        stream->playingSinceNanos = monotonic_nanos_now();
+    pthread_mutex_unlock(&g_audio_control_lock);
+}
+
+/* Blocks the TCP reader while the app already holds enough audio. Never
+ * blocks during a flush, so stale packets are read and dropped right away. */
+static void audio_pacer_wait(carplay_audio_stream_t *stream,
+                             uint64_t generation) {
+    double rate = audio_sample_rate(stream->formatMask);
+    if (rate <= 0) return;
+    while (stream->running && stream->generation == generation) {
+        pthread_mutex_lock(&g_audio_control_lock);
+        uint64_t played = stream->playedNanos;
+        if (stream->playingSinceNanos)
+            played += monotonic_nanos_now() - stream->playingSinceNanos;
+        double ahead = (double)stream->forwardedFrames / rate -
+                       (double)played / 1e9;
+        bool flushing = stream->flushPending;
+        pthread_mutex_unlock(&g_audio_control_lock);
+        if (flushing || ahead < BUFFERED_AHEAD_SECONDS) return;
+        usleep(20000);
+    }
+}
+/* END buffered pacing */
 
 static void audio_receiver_func(void *arg) {
     carplay_audio_receiver_context_t *context = arg;
@@ -3447,6 +3506,7 @@ static void audio_receiver_func(void *arg) {
                    stream->type, client);
             while (stream->running &&
                    stream->generation == generation) {
+                audio_pacer_wait(stream, generation);
                 uint8_t lengthBytes[2];
                 if (!tcp_read_exact(client, lengthBytes,
                                     sizeof(lengthBytes))) break;
@@ -4748,6 +4808,9 @@ static void handle_rtsp_setup(int sock, const HTTPReq *r) {
                         audio->flushUntilSequence = 0;
                         audio->flushUntilTimestamp = 0;
                         audio->flushDropCount = 0;
+                        audio->forwardedFrames = 0;
+                        audio->playedNanos = 0;
+                        audio->playingSinceNanos = 0;
                         pthread_mutex_unlock(&g_audio_control_lock);
                         pthread_mutex_lock(&g_audio_feedback_lock);
                         audio->renderedSampleTime = 0;
@@ -5029,6 +5092,8 @@ static void handle_setrate(int sock, const HTTPReq *r) {
                           NULL, NULL, 0, r->cseq);
             return;
         }
+        audio_pacer_set_playing(audio_stream_for_type(103),
+                                rate.doubleValue != 0.0);
 
         /*
          * MainBuffered uses SETRATE as its playback anchor. Apple's receiver
@@ -5090,6 +5155,7 @@ static void handle_setrate_anchor_time(int sock, const HTTPReq *r) {
         }
 
         bool paused = rate.doubleValue == 0.0;
+        audio_pacer_set_playing(audio_stream_for_type(103), !paused);
         printf("[AUDIO] SETRATEANCHORTIME rate=%s -> %s\n",
                rate.stringValue.UTF8String,
                paused ? "pause" : "resume");
@@ -5135,6 +5201,7 @@ static void handle_flush_buffered(int sock, const HTTPReq *r) {
             audio->flushUntilTimestamp = timestamp;
             audio->flushDropCount = 0;
             pthread_mutex_unlock(&g_audio_control_lock);
+            audio_pacer_reset(audio);
 
             /* Old render coordinates no longer describe the media epoch. */
             pthread_mutex_lock(&g_audio_feedback_lock);
