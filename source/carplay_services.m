@@ -5601,6 +5601,14 @@ static bool start_airplay_server(uint16_t port) {
             char host[NI_MAXHOST], serv[NI_MAXSERV];
             sockaddr_to_numeric((struct sockaddr *)&ca, cl,
                                 host, sizeof(host), serv, sizeof(serv));
+            /* g_enc is shared: a second connection would fail to decrypt
+             * and its cleanup would exit() the live session. */
+            if (g_enc.active) {
+                printf("[AP] Rejecting %s:%s, session already running\n", host, serv);
+                fflush(stdout);
+                close(c);
+                continue;
+            }
             printf("\n[AP] *** NEW CONNECTION from %s:%s family=%s ***\n",
                    host, serv, addr_family_name(ca.ss_family));
             fflush(stdout);
